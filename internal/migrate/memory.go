@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -19,13 +18,49 @@ type MemoryFile struct {
 	Description     string // from frontmatter description
 	OriginSessionID string // from metadata.originSessionId
 	CrossRefs       []string
+
+	// symlink is set when the directory entry is a symbolic link. Such files
+	// are migrated only when the session created them, never by following a
+	// link or a --memory name, so a link cannot pull in a file from
+	// outside the memory dir.
+	symlink bool
 }
 
-var crossRefRe = regexp.MustCompile(`\[\[([^\]]+)\]\]`)
+var (
+	crossRefRe = regexp.MustCompile(`\[\[([^\]]+)\]\]`)
+	// fencedCodeRe and inlineCodeRe match fenced code blocks and code
+	// spans, whose [[...]] (such as a shell test) is not a memory link.
+	fencedCodeRe = regexp.MustCompile("(?ms)^[ \t]*```.*?^[ \t]*```|^[ \t]*~~~.*?^[ \t]*~~~")
+	inlineCodeRe = regexp.MustCompile("``[^\n]*?``|`[^`\n]*`")
+)
+
+// memoryIndexName is the per-project index of memory files.
+const memoryIndexName = "MEMORY.md"
 
 // DiscoverMemoryFiles scans a project's memory/ dir for .md files whose
 // frontmatter originSessionId matches sessionID.
 func DiscoverMemoryFiles(projectDir, sessionID string) ([]MemoryFile, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	all, err := LoadMemoryFiles(projectDir)
+	if err != nil {
+		return nil, err
+	}
+	var matched []MemoryFile
+	for _, mf := range all {
+		if mf.OriginSessionID == sessionID {
+			matched = append(matched, mf)
+		}
+	}
+	return matched, nil
+}
+
+// LoadMemoryFiles returns every memory file in a project's memory/ dir
+// except the MEMORY.md index, sorted by filename. Files without frontmatter
+// are included with only Filename and CrossRefs set, so links to them can
+// still be resolved by filename.
+func LoadMemoryFiles(projectDir string) ([]MemoryFile, error) {
 	memDir := filepath.Join(projectDir, "memory")
 	entries, err := os.ReadDir(memDir)
 	if err != nil {
@@ -35,21 +70,25 @@ func DiscoverMemoryFiles(projectDir, sessionID string) ([]MemoryFile, error) {
 		return nil, fmt.Errorf("migrate: read memory dir: %w", err)
 	}
 
-	var matched []MemoryFile
+	var files []MemoryFile
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".md" || e.Name() == "MEMORY.md" {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".md" || e.Name() == memoryIndexName {
 			continue
 		}
 		path := filepath.Join(memDir, e.Name())
-		mf, err := parseMemoryFile(path)
-		if err != nil || mf == nil {
+		// Stat follows a symlink: only regular files are read, so a FIFO or a
+		// link to a device can never block or exhaust memory.
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if mf.OriginSessionID == sessionID {
-			matched = append(matched, *mf)
+		mf, err := parseMemoryFile(path)
+		if err != nil {
+			continue
 		}
+		mf.symlink = e.Type()&os.ModeSymlink != 0
+		files = append(files, *mf)
 	}
-	return matched, nil
+	return files, nil
 }
 
 func parseMemoryFile(path string) (*MemoryFile, error) {
@@ -64,11 +103,13 @@ func parseMemoryFile(path string) (*MemoryFile, error) {
 	}
 
 	if !strings.HasPrefix(content, "---\n") {
-		return nil, nil
+		mf.CrossRefs = extractCrossRefs(content)
+		return mf, nil
 	}
 	endIdx := strings.Index(content[4:], "\n---")
 	if endIdx < 0 {
-		return nil, nil
+		mf.CrossRefs = extractCrossRefs(content)
+		return mf, nil
 	}
 	frontmatter := content[4 : 4+endIdx]
 
@@ -86,15 +127,31 @@ func parseMemoryFile(path string) (*MemoryFile, error) {
 		}
 	}
 
-	body := content[4+endIdx+4:]
-	for _, m := range crossRefRe.FindAllStringSubmatch(body, -1) {
-		mf.CrossRefs = append(mf.CrossRefs, m[1])
-	}
-
-	if mf.OriginSessionID == "" {
-		return nil, nil
-	}
+	mf.CrossRefs = extractCrossRefs(content[4+endIdx+4:])
 	return mf, nil
+}
+
+// extractCrossRefs returns the text of the [[...]] links in body, trimmed.
+// Links inside ``` or ~~~ fences and `code spans` are ignored, as are links
+// with no target, such as [[#heading]] (a link within the same file).
+func extractCrossRefs(body string) []string {
+	body = fencedCodeRe.ReplaceAllString(body, "")
+	body = inlineCodeRe.ReplaceAllString(body, "")
+	var refs []string
+	for _, m := range crossRefRe.FindAllStringSubmatch(body, -1) {
+		if normalizeRef(m[1]) != "" {
+			refs = append(refs, strings.TrimSpace(m[1]))
+		}
+	}
+	return refs
+}
+
+// normalizeRef drops a link's "|alias" or "#heading" suffix.
+func normalizeRef(ref string) string {
+	if i := strings.IndexAny(ref, "|#"); i >= 0 {
+		ref = ref[:i]
+	}
+	return strings.TrimSpace(ref)
 }
 
 func parseYAMLField(line string) (key, value string, ok bool) {
@@ -122,7 +179,9 @@ func CopyMemoryFiles(sourceProjectDir, targetProjectDir string, files []MemoryFi
 		srcPath := filepath.Join(srcMemDir, mf.Filename)
 		dstPath := filepath.Join(dstMemDir, mf.Filename)
 
-		if _, err := os.Stat(dstPath); err == nil {
+		// Lstat, not Stat: a dangling symlink in the target also counts as
+		// existing, so a copy can never be written through it.
+		if _, err := os.Lstat(dstPath); err == nil {
 			skipped = append(skipped, mf.Filename)
 			continue
 		}
@@ -146,7 +205,9 @@ func MoveMemoryFiles(sourceProjectDir, targetProjectDir string, files []MemoryFi
 		srcPath := filepath.Join(srcMemDir, mf.Filename)
 		dstPath := filepath.Join(dstMemDir, mf.Filename)
 
-		if _, err := os.Stat(dstPath); err == nil {
+		// Lstat, not Stat: a dangling symlink in the target also counts as
+		// existing, so a copy can never be written through it.
+		if _, err := os.Lstat(dstPath); err == nil {
 			skipped = append(skipped, mf.Filename)
 			continue
 		}
@@ -170,7 +231,9 @@ func copyFile(src, dst string) error {
 	}
 	defer s.Close()
 
-	d, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// O_EXCL and no-follow: never write through a file or symlink that
+	// appeared at dst after the caller checked it.
+	d, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 	if err != nil {
 		return err
 	}
@@ -184,133 +247,4 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return d.Close()
-}
-
-// UpdateMemoryIndex adds entries for the given files to the target MEMORY.md
-// and optionally removes them from the source MEMORY.md.
-func UpdateMemoryIndex(sourceProjectDir, targetProjectDir string, files []MemoryFile, removeFromSource bool) error {
-	if len(files) == 0 {
-		return nil
-	}
-
-	targetIndex := filepath.Join(targetProjectDir, "memory", "MEMORY.md")
-	if err := addToMemoryIndex(targetIndex, files); err != nil {
-		return fmt.Errorf("migrate: update target MEMORY.md: %w", err)
-	}
-
-	if removeFromSource {
-		sourceIndex := filepath.Join(sourceProjectDir, "memory", "MEMORY.md")
-		if err := removeFromMemoryIndex(sourceIndex, files); err != nil {
-			return fmt.Errorf("migrate: update source MEMORY.md: %w", err)
-		}
-	}
-	return nil
-}
-
-func addToMemoryIndex(indexPath string, files []MemoryFile) error {
-	existing := ""
-	if data, err := os.ReadFile(indexPath); err == nil {
-		existing = string(data)
-	}
-
-	existingFiles := make(map[string]bool)
-	for _, line := range strings.Split(existing, "\n") {
-		for _, mf := range files {
-			if strings.Contains(line, mf.Filename) {
-				existingFiles[mf.Filename] = true
-			}
-		}
-	}
-
-	var toAdd []string
-	for _, mf := range files {
-		if existingFiles[mf.Filename] {
-			continue
-		}
-		title := mf.Name
-		if title == "" {
-			title = strings.TrimSuffix(mf.Filename, ".md")
-		}
-		desc := mf.Description
-		if desc == "" {
-			desc = "migrated memory"
-		}
-		toAdd = append(toAdd, fmt.Sprintf("- [%s](%s) — %s", title, mf.Filename, desc))
-	}
-
-	if len(toAdd) == 0 {
-		return nil
-	}
-
-	content := strings.TrimRight(existing, "\n")
-	if content == "" {
-		content = "# Memory"
-	}
-	content += "\n" + strings.Join(toAdd, "\n") + "\n"
-
-	if err := fsio.EnsureDir(filepath.Dir(indexPath), 0o700); err != nil {
-		return err
-	}
-	return fsio.WriteFileAtomic(indexPath, []byte(content), 0o644)
-}
-
-func removeFromMemoryIndex(indexPath string, files []MemoryFile) error {
-	data, err := os.ReadFile(indexPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	removeSet := make(map[string]bool)
-	for _, mf := range files {
-		removeSet[mf.Filename] = true
-	}
-
-	var kept []string
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		remove := false
-		for fn := range removeSet {
-			if strings.Contains(line, fn) {
-				remove = true
-				break
-			}
-		}
-		if !remove {
-			kept = append(kept, line)
-		}
-	}
-
-	result := strings.Join(kept, "\n")
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	return fsio.WriteFileAtomic(indexPath, []byte(result), 0o644)
-}
-
-// BrokenCrossRefs returns cross-references in the given files that point to
-// memory names NOT in the migrated set. These links will be broken after
-// migration.
-func BrokenCrossRefs(files []MemoryFile) []string {
-	nameSet := make(map[string]bool)
-	for _, mf := range files {
-		if mf.Name != "" {
-			nameSet[mf.Name] = true
-		}
-	}
-
-	seen := make(map[string]bool)
-	var broken []string
-	for _, mf := range files {
-		for _, ref := range mf.CrossRefs {
-			if !nameSet[ref] && !seen[ref] {
-				broken = append(broken, ref)
-				seen[ref] = true
-			}
-		}
-	}
-	return broken
 }

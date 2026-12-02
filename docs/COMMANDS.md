@@ -93,6 +93,25 @@ Refuses to refresh the active profile unless `--force` (the rotation invalidates
 - `invalid_grant` (refresh token expired or revoked) → marks `needs_reauth: true` on the profile, exits 1, instructs the user to `claude /login` and re-add.
 - 5xx / network → returns a wrapped `ErrNetwork`.
 
+## Session migration
+
+### `claudeorch session migrate --from <dir> --to <dir>`
+
+Move a session so that `/resume` in the target directory picks it up. `--session` takes a full ID, an ID prefix or a summary substring (default: most recent). `--dry-run` shows every planned step.
+
+**Memory files:**
+- `--with-memory copy|move` — include the memory files the session created (matched by frontmatter `originSessionId`). The target `MEMORY.md` gets their entries; on `move`, the source `MEMORY.md` loses the entries of files actually moved.
+- `--include-refs` — also include memories that the migrated memories link to with `[[...]]`. One level by default; `--include-refs-depth N` follows up to `N` levels (max `10`). Cycles are handled.
+- `--memory a,b` — also include the named memories, whichever session created them. A name that matches no file, or several, is an error before anything changes. Quote a filename that contains a comma: `--memory '"x, y.md"'`.
+
+A link or name matches a memory's exact filename first, then its frontmatter `name`, then its filename without `.md`; a `|alias` or `#heading` suffix is ignored. `[[...]]` inside a ```` ``` ```` or `~~~` fenced block or a `code span` is not a link (indented code blocks are still scanned).
+
+A `MEMORY.md` line is the entry for the file its first markdown link points to. Raw filenames such as `](my note.md)`, `<...>` destinations, `#anchors`, titles and `%20`-style escapes are all understood. A line whose first link is a web URL, or that has no link, is the entry for a filename it mentions as a whole word. New entries for filenames with spaces or special characters are written as `[Title](<my note.md>)`.
+
+Both extra options require `--with-memory`. Memories they add are always **copied**, even with `move`, because other sessions in the source project may rely on them. A file that already exists in the target is skipped, and a link that already resolves in the target is not followed. Symlinked memory files are never followed or selected by name.
+
+Links are not followed by default, since a linked memory may hold details that should not spread to another project. Instead, a dry run lists each linked memory that would be left behind, with its description and the exact flags that would include it, and reports ambiguous links and links that match no memory file separately. A real run prints the same problems once, as warnings.
+
 ## Session backups
 
 `claudeorch session migrate` writes a backup to `~/.claude/backups/migration-<session>-<unix-ts>/` before changing anything. Each one holds pre-migration copies of the session log, `history.jsonl`, session indexes and `MEMORY.md` files, so long sessions can make these large.

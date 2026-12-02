@@ -180,7 +180,7 @@ func TestUpdateMemoryIndex_AddToTarget(t *testing.T) {
 		{Filename: "note2.md", Name: "note-2", Description: "second note"},
 	}
 
-	if err := UpdateMemoryIndex(srcDir, dstDir, files, false); err != nil {
+	if err := UpdateMemoryIndex(srcDir, dstDir, files, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -207,7 +207,7 @@ func TestUpdateMemoryIndex_RemoveFromSource(t *testing.T) {
 		{Filename: "note1.md", Name: "note-1", Description: "first note"},
 	}
 
-	if err := UpdateMemoryIndex(srcDir, dstDir, files, true); err != nil {
+	if err := UpdateMemoryIndex(srcDir, dstDir, files, files); err != nil {
 		t.Fatal(err)
 	}
 
@@ -231,7 +231,7 @@ func TestUpdateMemoryIndex_NoDuplicates(t *testing.T) {
 		{Filename: "note1.md", Name: "note-1", Description: "first note"},
 	}
 
-	if err := UpdateMemoryIndex(srcDir, dstDir, files, false); err != nil {
+	if err := UpdateMemoryIndex(srcDir, dstDir, files, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -239,28 +239,6 @@ func TestUpdateMemoryIndex_NoDuplicates(t *testing.T) {
 	count := strings.Count(string(data), "note1.md")
 	if count != 1 {
 		t.Errorf("note1.md should appear exactly once, got %d: %s", count, string(data))
-	}
-}
-
-func TestBrokenCrossRefs(t *testing.T) {
-	files := []MemoryFile{
-		{Name: "note-1", CrossRefs: []string{"note-2", "external-ref"}},
-		{Name: "note-2", CrossRefs: []string{"note-1"}},
-	}
-	broken := BrokenCrossRefs(files)
-	if len(broken) != 1 || broken[0] != "external-ref" {
-		t.Errorf("broken = %v, want [external-ref]", broken)
-	}
-}
-
-func TestBrokenCrossRefs_NoBroken(t *testing.T) {
-	files := []MemoryFile{
-		{Name: "note-1", CrossRefs: []string{"note-2"}},
-		{Name: "note-2", CrossRefs: []string{"note-1"}},
-	}
-	broken := BrokenCrossRefs(files)
-	if len(broken) != 0 {
-		t.Errorf("broken = %v, want empty", broken)
 	}
 }
 

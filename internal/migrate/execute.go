@@ -36,6 +36,10 @@ const (
 	ActionCopyMemory
 	ActionMoveMemory
 	ActionUpdateMemoryIndex
+	// ActionMemoryLinkWarning reports a [[link]] that will not resolve after
+	// migration. It is shown by a dry run; Execute reports the same problems
+	// once, after the memory files have been migrated.
+	ActionMemoryLinkWarning
 )
 
 // Action is a planned step in a migration.
@@ -53,6 +57,22 @@ type MigrateOptions struct {
 	SessionID  string // optional — empty means most recent
 	DryRun     bool
 	MemoryMode MemoryMode
+	// MemoryNames names extra memories to migrate regardless of which
+	// session created them. They are always copied. Requires MemoryMode.
+	MemoryNames []string
+	// MemoryRefDepth is how many levels of [[links]] to follow from the
+	// selected memories (0 = none). Linked memories are always copied.
+	// Requires MemoryMode.
+	MemoryRefDepth int
+}
+
+// migrationPlan is a planned migration plus the state Execute needs.
+type migrationPlan struct {
+	actions       []Action
+	session       *SessionInfo
+	sourceProject string
+	targetProject string
+	memory        *MemorySelection // nil when memory is not migrated
 }
 
 // MigrateResult summarizes what happened.
@@ -138,34 +158,62 @@ func fmtAmbiguousError(query string, matches []SessionInfo) error {
 
 // Plan builds the list of actions for a migration without executing them.
 func Plan(opts MigrateOptions) ([]Action, *SessionInfo, error) {
-	sourceProject, err := ProjectDir(opts.SourceDir)
+	p, err := buildPlan(opts)
 	if err != nil {
 		return nil, nil, err
 	}
+	return p.actions, p.session, nil
+}
+
+// validateMemoryOptions rejects memory options that cannot be honoured.
+func validateMemoryOptions(opts MigrateOptions) error {
+	switch opts.MemoryMode {
+	case MemoryNone, MemoryCopy, MemoryMove:
+	default:
+		return fmt.Errorf("migrate: invalid memory mode %q: must be %q or %q", opts.MemoryMode, MemoryCopy, MemoryMove)
+	}
+	if opts.MemoryRefDepth < 0 || opts.MemoryRefDepth > MaxMemoryRefDepth {
+		return fmt.Errorf("migrate: memory reference depth must be between 0 and %d, got %d", MaxMemoryRefDepth, opts.MemoryRefDepth)
+	}
+	if opts.MemoryMode == MemoryNone && (len(opts.MemoryNames) > 0 || opts.MemoryRefDepth > 0) {
+		return fmt.Errorf("migrate: selecting extra memories requires a memory mode (%q or %q)", MemoryCopy, MemoryMove)
+	}
+	return nil
+}
+
+func buildPlan(opts MigrateOptions) (*migrationPlan, error) {
+	if err := validateMemoryOptions(opts); err != nil {
+		return nil, err
+	}
+
+	sourceProject, err := ProjectDir(opts.SourceDir)
+	if err != nil {
+		return nil, err
+	}
 
 	if _, err := os.Stat(sourceProject); os.IsNotExist(err) {
-		return nil, nil, fmt.Errorf("migrate: no Claude project found for source: %s (looked for: %s)",
+		return nil, fmt.Errorf("migrate: no Claude project found for source: %s (looked for: %s)",
 			opts.SourceDir, sourceProject)
 	}
 
 	sessions, err := DiscoverSessions(sourceProject)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	session, err := ResolveSession(sessions, opts.SessionID)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	targetProject, err := ProjectDir(opts.TargetDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	sid := session.SessionID
 	if !isValidSessionID(sid) {
-		return nil, nil, fmt.Errorf("migrate: invalid session ID %q (must be ≥8 chars, no path separators or '..')", sid)
+		return nil, fmt.Errorf("migrate: invalid session ID %q (must be ≥8 chars, no path separators or '..')", sid)
 	}
 
 	var actions []Action
@@ -194,7 +242,7 @@ func Plan(opts MigrateOptions) ([]Action, *SessionInfo, error) {
 
 	configHome, err := paths.ClaudeConfigHome()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	sessionEnvDir := filepath.Join(configHome, "session-env", sid)
 	if _, err := os.Stat(sessionEnvDir); err == nil {
@@ -224,45 +272,19 @@ func Plan(opts MigrateOptions) ([]Action, *SessionInfo, error) {
 		Desc: "Rewrite project references in history.jsonl",
 	})
 
-	memFiles, _ := DiscoverMemoryFiles(sourceProject, sid)
-	if len(memFiles) > 0 {
-		if opts.MemoryMode == MemoryCopy || opts.MemoryMode == MemoryMove {
-			verb := "Copy"
-			kind := ActionCopyMemory
-			if opts.MemoryMode == MemoryMove {
-				verb = "Move"
-				kind = ActionMoveMemory
-			}
-			for _, mf := range memFiles {
-				actions = append(actions, Action{
-					Kind: kind,
-					Desc: fmt.Sprintf("%s memory file: %s", verb, mf.Filename),
-				})
-			}
-			actions = append(actions, Action{
-				Kind: ActionUpdateMemoryIndex,
-				Desc: "Update MEMORY.md indexes (source and target)",
-			})
-			if broken := BrokenCrossRefs(memFiles); len(broken) > 0 {
-				actions = append(actions, Action{
-					Kind: ActionNote,
-					Desc: fmt.Sprintf("Warning: cross-references to unmigrated memories: %s", strings.Join(broken, ", ")),
-				})
-			}
-		} else {
-			names := make([]string, 0, len(memFiles))
-			for _, mf := range memFiles {
-				names = append(names, mf.Filename)
-			}
-			actions = append(actions, Action{
-				Kind: ActionNote,
-				Desc: fmt.Sprintf("%d memory file(s) reference this session: %s — use --with-memory to include them",
-					len(memFiles), strings.Join(names, ", ")),
-			})
-		}
+	memActions, memory, err := planMemory(opts, sourceProject, targetProject, sid)
+	if err != nil {
+		return nil, err
 	}
+	actions = append(actions, memActions...)
 
-	return actions, session, nil
+	return &migrationPlan{
+		actions:       actions,
+		session:       session,
+		sourceProject: sourceProject,
+		targetProject: targetProject,
+		memory:        memory,
+	}, nil
 }
 
 // Execute runs the full migration: backup, move files, update indexes.
@@ -271,10 +293,11 @@ func Execute(opts MigrateOptions) (*MigrateResult, error) {
 		return nil, fmt.Errorf("migrate: source and target directories are the same: %s", opts.SourceDir)
 	}
 
-	actions, session, err := Plan(opts)
+	p, err := buildPlan(opts)
 	if err != nil {
 		return nil, err
 	}
+	actions, session := p.actions, p.session
 	sid := session.SessionID
 
 	configHome, err := paths.ClaudeConfigHome()
@@ -296,13 +319,15 @@ func Execute(opts MigrateOptions) (*MigrateResult, error) {
 		return nil, fmt.Errorf("migrate: session %s is currently running (PID %d) — close it first", sid, pid)
 	}
 
-	sourceProject, err := ProjectDir(opts.SourceDir)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: resolve source project: %w", err)
-	}
-	targetProject, err := ProjectDir(opts.TargetDir)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: resolve target project: %w", err)
+	sourceProject, targetProject := p.sourceProject, p.targetProject
+
+	// Re-select memory under the lock: a migration that finished while this
+	// one waited may have moved or added memory files. Doing it before the
+	// backup means a --memory name that no longer resolves fails cleanly.
+	if p.memory != nil {
+		if _, p.memory, err = planMemory(opts, sourceProject, targetProject, sid); err != nil {
+			return nil, err
+		}
 	}
 
 	backupDir, err := CreateBackupDir(sid)
@@ -393,58 +418,16 @@ func Execute(opts MigrateOptions) (*MigrateResult, error) {
 		case ActionCopyMemory, ActionMoveMemory:
 			// Handled in batch after all actions — see below.
 
-		case ActionUpdateMemoryIndex:
+		case ActionUpdateMemoryIndex, ActionMemoryLinkWarning:
 			// Handled in batch after all actions — see below.
 		}
 	}
 
-	if opts.MemoryMode == MemoryCopy || opts.MemoryMode == MemoryMove {
-		memFiles, err := DiscoverMemoryFiles(sourceProject, sid)
-		if err != nil {
-			return nil, fmt.Errorf("migrate: discover memory files: %w", err)
-		}
-		if len(memFiles) > 0 {
-			sourceMemIndex := filepath.Join(sourceProject, "memory", "MEMORY.md")
-			if err := BackupFile(backupDir, sourceMemIndex, "source-MEMORY.md.bak"); err != nil {
-				return nil, fmt.Errorf("migrate: backup source MEMORY.md: %w", err)
-			}
-			targetMemIndex := filepath.Join(targetProject, "memory", "MEMORY.md")
-			if err := BackupFile(backupDir, targetMemIndex, "target-MEMORY.md.bak"); err != nil {
-				return nil, fmt.Errorf("migrate: backup target MEMORY.md: %w", err)
-			}
-
-			var skipped []string
-			if opts.MemoryMode == MemoryMove {
-				skipped, err = MoveMemoryFiles(sourceProject, targetProject, memFiles)
-			} else {
-				skipped, err = CopyMemoryFiles(sourceProject, targetProject, memFiles)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("migrate: %s memory files: %w", opts.MemoryMode, err)
-			}
-			verb := "copied"
-			if opts.MemoryMode == MemoryMove {
-				verb = "moved"
-			}
-			result.Actions = append(result.Actions,
-				fmt.Sprintf("[%s] %d memory file(s)", verb, len(memFiles)-len(skipped)))
-			for _, s := range skipped {
-				result.Actions = append(result.Actions,
-					fmt.Sprintf("[skipped] %s (already exists in target)", s))
-			}
-
-			removeFromSource := opts.MemoryMode == MemoryMove
-			if err := UpdateMemoryIndex(sourceProject, targetProject, memFiles, removeFromSource); err != nil {
-				return nil, fmt.Errorf("migrate: update memory indexes: %w", err)
-			}
-			result.Actions = append(result.Actions, "[updated] MEMORY.md indexes")
-
-			if broken := BrokenCrossRefs(memFiles); len(broken) > 0 {
-				result.Actions = append(result.Actions,
-					fmt.Sprintf("[warning] Cross-references to unmigrated memories: %s", strings.Join(broken, ", ")))
-			}
-		}
+	memActions, err := executeMemory(opts, p, backupDir)
+	if err != nil {
+		return nil, err
 	}
+	result.Actions = append(result.Actions, memActions...)
 
 	result.Actions = append(result.Actions, autoPruneBackups()...)
 

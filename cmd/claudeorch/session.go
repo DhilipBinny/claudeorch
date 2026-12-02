@@ -109,14 +109,43 @@ func runSessionList(cmd *cobra.Command, dir string) error {
 	return nil
 }
 
+// migrateFlags holds the parsed flags of 'session migrate'.
+type migrateFlags struct {
+	sourceDir   string
+	targetDir   string
+	sessionID   string
+	dryRun      bool
+	withMemory  string
+	includeRefs bool
+	refDepth    int
+	memoryNames []string
+}
+
+// options validates the flags and converts them to migrate options; the
+// source and target directories are resolved later.
+func (f *migrateFlags) options(cmd *cobra.Command) (migrate.MigrateOptions, error) {
+	memMode, err := parseMemoryMode(f.withMemory)
+	if err != nil {
+		return migrate.MigrateOptions{}, err
+	}
+	depth, err := resolveRefDepth(cmd, f.includeRefs, f.refDepth)
+	if err != nil {
+		return migrate.MigrateOptions{}, err
+	}
+	if memMode == migrate.MemoryNone && (f.includeRefs || len(f.memoryNames) > 0) {
+		return migrate.MigrateOptions{}, fmt.Errorf("--include-refs and --memory require --with-memory copy or --with-memory move")
+	}
+	return migrate.MigrateOptions{
+		SessionID:      f.sessionID,
+		DryRun:         f.dryRun,
+		MemoryMode:     memMode,
+		MemoryNames:    f.memoryNames,
+		MemoryRefDepth: depth,
+	}, nil
+}
+
 func newSessionMigrateCmd() *cobra.Command {
-	var (
-		sourceDir  string
-		targetDir  string
-		sessionID  string
-		dryRun     bool
-		withMemory string
-	)
+	f := &migrateFlags{}
 	cmd := &cobra.Command{
 		Use:   "migrate",
 		Short: "Migrate a session from one project directory to another.",
@@ -134,22 +163,36 @@ Use --with-memory to include memory files that were created by the session:
   --with-memory move   Move memory files to target (removed from source)
 
 Memory files are matched by their frontmatter originSessionId field.
-MEMORY.md indexes are updated in both source and target.`,
+The target MEMORY.md index is updated, and on 'move' the source index too.
+
+Memories the session did not create can be added with --with-memory:
+  --include-refs        Also copy memories that the migrated memories link
+                        to with [[slug]] (one level; see --include-refs-depth)
+  --memory a,b          Also copy the named memories (filename or
+                        frontmatter name)
+
+These extra memories are always copied, never moved, because other sessions
+in the source project may rely on them. Links are not followed by default:
+a linked memory may hold details that should not spread to another project.
+A dry run lists linked memories that would be left behind.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			memMode, err := parseMemoryMode(withMemory)
+			opts, err := f.options(cmd)
 			if err != nil {
 				return err
 			}
-			return runSessionMigrate(cmd, sourceDir, targetDir, sessionID, dryRun, memMode)
+			return runSessionMigrate(cmd, f.sourceDir, f.targetDir, opts)
 		},
 	}
-	cmd.Flags().StringVar(&sourceDir, "from", "", "source project directory (required)")
-	cmd.Flags().StringVar(&targetDir, "to", "", "target project directory (required)")
-	cmd.Flags().StringVar(&sessionID, "session", "", "session ID, ID prefix, or name substring (default: most recent)")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be done without doing it")
-	cmd.Flags().StringVar(&withMemory, "with-memory", "", "migrate memory files: 'copy' or 'move'")
+	cmd.Flags().StringVar(&f.sourceDir, "from", "", "source project directory (required)")
+	cmd.Flags().StringVar(&f.targetDir, "to", "", "target project directory (required)")
+	cmd.Flags().StringVar(&f.sessionID, "session", "", "session ID, ID prefix, or name substring (default: most recent)")
+	cmd.Flags().BoolVar(&f.dryRun, "dry-run", false, "show what would be done without doing it")
+	cmd.Flags().StringVar(&f.withMemory, "with-memory", "", "migrate memory files: 'copy' or 'move'")
+	cmd.Flags().BoolVar(&f.includeRefs, "include-refs", false, "also copy memories linked with [[slug]] from migrated memories")
+	cmd.Flags().IntVar(&f.refDepth, "include-refs-depth", 1, "levels of [[slug]] links to follow with --include-refs")
+	cmd.Flags().StringSliceVar(&f.memoryNames, "memory", nil, "also copy these memories (filename or name, comma-separated)")
 	_ = cmd.MarkFlagRequired("from")
 	_ = cmd.MarkFlagRequired("to")
 	return cmd
@@ -168,7 +211,22 @@ func parseMemoryMode(s string) (migrate.MemoryMode, error) {
 	}
 }
 
-func runSessionMigrate(cmd *cobra.Command, sourceDir, targetDir, sessionID string, dryRun bool, memMode migrate.MemoryMode) error {
+// resolveRefDepth returns how many levels of memory links to follow: 0
+// without --include-refs, otherwise --include-refs-depth.
+func resolveRefDepth(cmd *cobra.Command, includeRefs bool, depth int) (int, error) {
+	if !includeRefs {
+		if cmd.Flags().Changed("include-refs-depth") {
+			return 0, fmt.Errorf("--include-refs-depth requires --include-refs")
+		}
+		return 0, nil
+	}
+	if depth < 1 || depth > migrate.MaxMemoryRefDepth {
+		return 0, fmt.Errorf("--include-refs-depth must be between 1 and %d, got %d", migrate.MaxMemoryRefDepth, depth)
+	}
+	return depth, nil
+}
+
+func runSessionMigrate(cmd *cobra.Command, sourceDir, targetDir string, opts migrate.MigrateOptions) error {
 	ui.Init(NoColor())
 
 	absSource, err := filepath.Abs(sourceDir)
@@ -190,17 +248,12 @@ func runSessionMigrate(cmd *cobra.Command, sourceDir, targetDir, sessionID strin
 		return fmt.Errorf("source and target directories are the same: %s", absSource)
 	}
 
-	opts := migrate.MigrateOptions{
-		SourceDir:  absSource,
-		TargetDir:  absTarget,
-		SessionID:  sessionID,
-		DryRun:     dryRun,
-		MemoryMode: memMode,
-	}
+	opts.SourceDir = absSource
+	opts.TargetDir = absTarget
 
 	out := cmd.OutOrStdout()
 
-	if dryRun {
+	if opts.DryRun {
 		actions, session, err := migrate.Plan(opts)
 		if err != nil {
 			return err
@@ -216,7 +269,7 @@ func runSessionMigrate(cmd *cobra.Command, sourceDir, targetDir, sessionID strin
 		fmt.Fprintf(out, "  Summary: %s\n", label)
 		fmt.Fprintf(out, "  From:    %s\n", absSource)
 		fmt.Fprintf(out, "  To:      %s\n\n", absTarget)
-		fmt.Fprintf(out, "Would perform %d actions:\n", len(actions))
+		fmt.Fprintf(out, "Would perform %d actions:\n", countSteps(actions))
 		for _, a := range actions {
 			fmt.Fprintf(out, "  %s\n", a.Desc)
 		}
@@ -242,6 +295,18 @@ func runSessionMigrate(cmd *cobra.Command, sourceDir, targetDir, sessionID strin
 	fmt.Fprintf(out, "\nMigration complete!\n")
 	fmt.Fprintf(out, "Run 'claude' in %s and use /resume to continue this session.\n\n", absTarget)
 	return nil
+}
+
+// countSteps counts planned actions, excluding link warnings, which are
+// reports rather than steps.
+func countSteps(actions []migrate.Action) int {
+	n := 0
+	for _, a := range actions {
+		if a.Kind != migrate.ActionMemoryLinkWarning {
+			n++
+		}
+	}
+	return n
 }
 
 func newSessionRestoreCmd() *cobra.Command {
